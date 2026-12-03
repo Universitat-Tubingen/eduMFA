@@ -30,6 +30,10 @@ msgstr ""
 msgid "Authentication failure. Wrong credentials"
 msgstr ""
 
+#: api/auth.py
+msgid "Token not verified."
+msgstr ""
+
 #: api/lib/prepolicy.py
 #, python-brace-format
 msgid "Missing description for {} token."
