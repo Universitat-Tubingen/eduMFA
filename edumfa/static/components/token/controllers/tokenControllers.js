@@ -167,6 +167,8 @@ myApp.controller("tokenEnrollController", [
   "U2fFactory",
   "webAuthnToken",
   "versioningSuffixProvider",
+  "$transitions",
+  "$window",
   function tokenEnrollController(
     $scope,
     TokenFactory,
@@ -184,14 +186,59 @@ myApp.controller("tokenEnrollController", [
     U2fFactory,
     webAuthnToken,
     versioningSuffixProvider,
+    $transitions,
+    $window,
   ) {
+    // An enrolled token in the rollout state "verify" can not be used until it
+    // is verified. Prevent the user from leaving this view by accident.
+    var isVerificationPending = function () {
+      return (
+        // there is nothing left to protect after a logout
+        !!AuthFactory.getAuthToken() &&
+        !!$scope.enrolledToken &&
+        $scope.enrolledToken.rollout_state === "verify"
+      );
+    };
+
+    // Closing or reloading the tab, or navigating to another page
+    var warnBeforeUnload = function (event) {
+      if (isVerificationPending()) {
+        event.preventDefault();
+        // needed by older browsers
+        event.returnValue = true;
+      }
+    };
+    $window.addEventListener("beforeunload", warnBeforeUnload);
+
+    // Navigating within the UI, including the back and forward buttons
+    var deregisterLeaveGuard = $transitions.onBefore({}, function (transition) {
+      // never block a logout
+      if (transition.to().name === "login" || !isVerificationPending()) {
+        return true;
+      }
+      return $window.confirm(
+        gettextCatalog.getString(
+          "The token has not been verified yet and can not be used until it " +
+            "is. Do you really want to leave this page?",
+        ),
+      );
+    });
+
+    $scope.$on("$destroy", function () {
+      $window.removeEventListener("beforeunload", warnBeforeUnload);
+      deregisterLeaveGuard();
+    });
+
     hotkeys.bindTo($scope).add({
       combo: "alt+e",
       description: gettextCatalog.getString("Enroll a new token"),
       callback: function (event, hotkey) {
         event.preventDefault();
         $state.go("token.enroll");
-        $scope.enrolledToken = null;
+        // keep the verification form, leaving it is handled by the guard
+        if (!isVerificationPending()) {
+          $scope.enrolledToken = null;
+        }
       },
     });
     hotkeys.bindTo($scope).add({
