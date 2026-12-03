@@ -669,6 +669,25 @@ myApp.controller("tokenEnrollController", [
       });
     };
 
+    // Warnung anzeigen, solange der Token auf Verifizierung wartet
+    var beforeUnloadHandler = function (event) {
+      if (
+        $scope.enrolledToken &&
+        $scope.enrolledToken.rollout_state === "verify"
+      ) {
+        event.preventDefault();
+        event.returnValue = "";
+        return "";
+      }
+    };
+
+    window.addEventListener("beforeunload", beforeUnloadHandler);
+
+    // Event-Handler beim Verlassen des Controllers entfernen
+    $scope.$on("$destroy", function () {
+      window.removeEventListener("beforeunload", beforeUnloadHandler);
+    });
+
     // Special Token functions
     $scope.sshkeyChanged = function () {
       var keyArr = $scope.form.sshkey.split(" ");
