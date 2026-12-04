@@ -418,7 +418,7 @@ def get_auth_token():
             else []
         )
         error_message = (
-            _("Token not verified. Token will be deleted tonight. Create new token afterwards")
+            _("Token not verified.")
             if unverified_tokens
             else _("Authentication failure. Wrong credentials")
         )
