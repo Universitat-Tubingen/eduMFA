@@ -32,6 +32,10 @@ msgstr "Authentifizierungsfehler. Fehlender Benutzername"
 msgid "Authentication failure. Wrong credentials"
 msgstr "Authentifizierungsfehler. Falsche Login-Daten"
 
+#: api/auth.py
+msgid "Token not verified."
+msgstr "Token nicht verifiziert."
+
 #: api/lib/prepolicy.py
 #, python-brace-format
 msgid "Missing description for {} token."

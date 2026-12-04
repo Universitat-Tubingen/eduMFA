@@ -86,6 +86,8 @@ from edumfa.lib.event import EventConfiguration, event
 from edumfa.lib.framework import get_app_config_value
 from edumfa.lib.policy import REMOTE_USER, PolicyClass
 from edumfa.lib.realm import get_default_realm, realm_is_defined
+from edumfa.lib.token import get_tokens
+from edumfa.lib.tokenclass import ROLLOUTSTATE
 from edumfa.lib.user import User, log_used_user, split_user
 from edumfa.lib.utils import get_client_ip, hexlify_and_unicode, to_unicode
 
@@ -410,8 +412,18 @@ def get_auth_token():
                 )
 
     if not admin_auth and not user_auth:
+        unverified_tokens = (
+            get_tokens(user=user_obj, rollout_state=ROLLOUTSTATE.VERIFYPENDING)
+            if user_obj and not user_obj.is_empty()
+            else []
+        )
+        error_message = (
+            _("Token not verified.")
+            if unverified_tokens
+            else _("Authentication failure. Wrong credentials")
+        )
         raise AuthError(
-            _("Authentication failure. Wrong credentials"),
+            error_message,
             id=ERROR.AUTHENTICATE_WRONG_CREDENTIALS,
             details=details or {},
         )
