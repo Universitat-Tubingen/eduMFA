@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 #
 # License:  AGPLv3
 # This file is part of eduMFA. eduMFA is a fork of privacyIDEA which was forked from LinOTP.
@@ -39,6 +38,7 @@ from sqlalchemy.orm import sessionmaker
 from sqlalchemy.schema import CreateSequence, Sequence
 
 from edumfa.lib.crypto import (
+    NullCryptoObj,
     SecretObj,
     decryptPin,
     encrypt,
@@ -51,7 +51,12 @@ from edumfa.lib.crypto import (
 )
 from edumfa.lib.error import ResourceNotFoundError
 from edumfa.lib.framework import get_app_config_value
-from edumfa.lib.utils import convert_column_to_unicode, hexlify_and_unicode, is_true
+from edumfa.lib.utils import (
+    convert_column_to_unicode,
+    hexlify_and_unicode,
+    is_true,
+    to_unicode,
+)
 
 from .lib.log import log_with
 
@@ -175,7 +180,7 @@ class Token(MethodsMixin, db.Model):
 
     __tablename__ = "token"
     __table_args__ = {"mysql_row_format": "DYNAMIC"}
-    id = db.Column(db.Integer, Sequence("token_seq"), primary_key=True, nullable=False)
+    id = db.Column(db.Integer, Sequence("token_seq", start=1, minvalue=1), primary_key=True, nullable=False)
     description = db.Column(db.Unicode(80), default="")
     serial = db.Column(
         db.Unicode(40), default="", unique=True, nullable=False, index=True
@@ -215,7 +220,7 @@ class Token(MethodsMixin, db.Model):
         realm=None,
         **kwargs,
     ):
-        super(Token, self).__init__(**kwargs)
+        super().__init__(**kwargs)
         self.serial = "" + serial
         self.tokentype = tokentype
         self.count = 0
@@ -288,15 +293,32 @@ class Token(MethodsMixin, db.Model):
         return data
 
     @log_with(log, hide_args=[1])
-    def set_otpkey(self, otpkey, reset_failcount=True):
-        iv = geturandom(16)
-        self.key_enc = encrypt(otpkey, iv)
+    def set_otpkey(self, otpkey, reset_failcount=True, encrypted=True):
+        """
+        Store the otpkey of the token and reset the OTP counter.
+
+        :param otpkey: the otpkey to store
+        :type otpkey: str or bytes
+        :param reset_failcount: whether to reset the failcounter as well
+        :type reset_failcount: bool
+        :param encrypted: If ``True`` (the default), the otpkey is encrypted
+            with the security module before it is stored. Set it to ``False``
+            for values that are not secret, like the credential id of a
+            WebAuthn token, to avoid the costly encryption and decryption.
+            Such values are stored as they are with an empty IV, which marks
+            them as unencrypted for :py:meth:`get_otpkey`.
+        :type encrypted: bool
+        """
+        if encrypted:
+            iv = geturandom(16)
+            self.key_enc = encrypt(otpkey, iv)
+            self.key_iv = hexlify_and_unicode(iv)
+        else:
+            self.key_enc = to_unicode(otpkey)
+            self.key_iv = ""
         length = len(self.key_enc)
         if length > Token.key_enc.property.columns[0].type.length:
-            log.error(
-                "Key {0!s} exceeds database field {1:d}!".format(self.serial, length)
-            )
-        self.key_iv = hexlify_and_unicode(iv)
+            log.error(f"Key {self.serial} exceeds database field {length:d}!")
         self.count = 0
         if reset_failcount is True:
             self.failcount = 0
@@ -381,8 +403,33 @@ class Token(MethodsMixin, db.Model):
         self.user_pin = encrypt(userPin, iv)
         self.user_pin_iv = hexlify_and_unicode(iv)
 
+    def is_otpkey_encrypted(self):
+        """
+        Check whether the otpkey of this token is stored encrypted.
+
+        Encrypted otpkeys always come with an IV. An empty IV marks an otpkey
+        that was stored in plain text via ``set_otpkey(..., encrypted=False)``.
+
+        :rtype: bool
+        """
+        return bool(self._fix_spaces(self.key_iv))
+
     @log_with(log)
-    def get_otpkey(self):
+    def get_otpkey(self, encrypted=None):
+        """
+        Return the otpkey of the token as an object with a ``getKey()`` method.
+
+        :param encrypted: ``True`` to decrypt the stored value, ``False`` to
+            return it as it is stored. Defaults to ``None``, which detects the
+            storage format via :py:meth:`is_otpkey_encrypted`.
+        :type encrypted: bool or None
+        :return: the otpkey
+        :rtype: SecretObj or NullCryptoObj
+        """
+        if encrypted is None:
+            encrypted = self.is_otpkey_encrypted()
+        if not encrypted:
+            return NullCryptoObj(self.key_enc)
         key = binascii.unhexlify(self.key_enc)
         iv = binascii.unhexlify(self.key_iv)
         secret = SecretObj(key, iv)
@@ -428,9 +475,7 @@ class Token(MethodsMixin, db.Model):
         seed_str = self._fix_spaces(self.pin_seed)
         seed = binascii.unhexlify(seed_str)
         hPin = hash(pin, seed)
-        log.debug(
-            "hPin: {0!s}, pin: {1!r}, seed: {2!s}".format(hPin, pin, self.pin_seed)
-        )
+        log.debug(f"hPin: {hPin}, pin: {pin!r}, seed: {self.pin_seed}")
         return hPin
 
     @log_with(log)
@@ -449,10 +494,10 @@ class Token(MethodsMixin, db.Model):
             upin = pin
         if hashed is True:
             self.set_hashed_pin(upin)
-            log.debug("setPin(HASH:{0!r})".format(self.pin_hash))
+            log.debug(f"setPin(HASH:{self.pin_hash!r})")
         else:
             self.pin_hash = "@@" + encryptPin(upin)
-            log.debug("setPin(ENCR:{0!r})".format(self.pin_hash))
+            log.debug(f"setPin(ENCR:{self.pin_hash!r})")
         return self.pin_hash
 
     def check_pin(self, pin):
@@ -575,10 +620,10 @@ class Token(MethodsMixin, db.Model):
         """
         ldict = {}
         for attr in self.__dict__:
-            key = "{0!r}".format(attr)
-            val = "{0!r}".format(getattr(self, attr))
+            key = f"{attr!r}"
+            val = f"{getattr(self, attr)!r}"
             ldict[key] = val
-        res = "<{0!r} {1!r}>".format(self.__class__, ldict)
+        res = f"<{self.__class__!r} {ldict!r}>"
         return res
 
     def set_info(self, info):
@@ -702,7 +747,7 @@ class TokenInfo(MethodsMixin, db.Model):
     """
 
     __tablename__ = "tokeninfo"
-    id = db.Column(db.Integer, Sequence("tokeninfo_seq"), primary_key=True)
+    id = db.Column(db.Integer, Sequence("tokeninfo_seq", start=1, minvalue=1), primary_key=True)
     Key = db.Column(db.Unicode(255), nullable=False)
     Value = db.Column(db.UnicodeText(), default="")
     Type = db.Column(db.Unicode(100), default="")
@@ -724,7 +769,16 @@ class TokenInfo(MethodsMixin, db.Model):
         self.Description = Description
 
     def save(self, persistent=True):
-        ti_func = TokenInfo.query.filter_by(token_id=self.token_id, Key=self.Key).first
+        # Use a locking read (SELECT ... FOR UPDATE) so concurrent saves of the
+        # same (token_id, Key) row serialize instead of racing. This avoids the
+        # MariaDB error 1020 (ER_CHECKREAD) that concurrent token validations
+        # trigger when they update the same tokeninfo row. FOR UPDATE is a no-op
+        # on SQLite (silently ignored by its dialect).
+        ti_func = (
+            TokenInfo.query.filter_by(token_id=self.token_id, Key=self.Key)
+            .with_for_update()
+            .first
+        )
         ti = ti_func()
         if ti is None:
             # create a new one
@@ -736,14 +790,11 @@ class TokenInfo(MethodsMixin, db.Model):
             else:
                 ret = self.id
         else:
-            # update
-            TokenInfo.query.filter_by(token_id=self.token_id, Key=self.Key).update(
-                {
-                    "Value": self.Value,
-                    "Description": self.Description,
-                    "Type": self.Type,
-                }
-            )
+            # Update the row we just locked with FOR UPDATE in this same
+            # transaction, instead of issuing a second, separate query for it.
+            ti.Value = self.Value
+            ti.Description = self.Description
+            ti.Type = self.Type
             ret = ti.id
         if persistent:
             db.session.commit()
@@ -768,7 +819,7 @@ class CustomUserAttribute(MethodsMixin, db.Model):
     """
 
     __tablename__ = "customuserattribute"
-    id = db.Column(db.Integer(), Sequence("customuserattribute_seq"), primary_key=True)
+    id = db.Column(db.Integer(), Sequence("customuserattribute_seq", start=1, minvalue=1), primary_key=True)
     user_id = db.Column(db.Unicode(320), default="", index=True)
     resolver = db.Column(db.Unicode(120), default="", index=True)
     realm_id = db.Column(db.Integer(), db.ForeignKey("realm.id"))
@@ -882,7 +933,7 @@ class Config(TimestampMethodsMixin, db.Model):
         self.Description = convert_column_to_unicode(Description)
 
     def __str__(self):
-        return "<{0!s} ({1!s})>".format(self.Key, self.Type)
+        return f"<{self.Key} ({self.Type})>"
 
     def save(self):
         db.session.add(self)
@@ -907,7 +958,7 @@ class Realm(TimestampMethodsMixin, db.Model):
 
     __tablename__ = "realm"
     __table_args__ = {"mysql_row_format": "DYNAMIC"}
-    id = db.Column(db.Integer, Sequence("realm_seq"), primary_key=True, nullable=False)
+    id = db.Column(db.Integer, Sequence("realm_seq", start=1, minvalue=1), primary_key=True, nullable=False)
     name = db.Column(db.Unicode(255), default="", unique=True, nullable=False)
     default = db.Column(db.Boolean(), default=False)
     option = db.Column(db.Unicode(40), default="")
@@ -942,7 +993,7 @@ class CAConnector(TimestampMethodsMixin, db.Model):
     __tablename__ = "caconnector"
     __table_args__ = {"mysql_row_format": "DYNAMIC"}
     id = db.Column(
-        db.Integer, Sequence("caconnector_seq"), primary_key=True, nullable=False
+        db.Integer, Sequence("caconnector_seq", start=1, minvalue=1), primary_key=True, nullable=False
     )
     name = db.Column(db.Unicode(255), default="", unique=True, nullable=False)
     catype = db.Column(db.Unicode(255), default="", nullable=False)
@@ -970,7 +1021,7 @@ class CAConnector(TimestampMethodsMixin, db.Model):
 class CAConnectorConfig(db.Model):
     """
     Each CAConnector can have multiple configuration entries.
-    Each CA Connector type can have different required config values. Therefor
+    Each CA Connector type can have different required config values. Therefore
     the configuration is stored in simple key/value pairs. If the type of a
     config entry is set to "password" the value of this config entry is stored
     encrypted.
@@ -979,7 +1030,7 @@ class CAConnectorConfig(db.Model):
     """
 
     __tablename__ = "caconnectorconfig"
-    id = db.Column(db.Integer, Sequence("caconfig_seq"), primary_key=True)
+    id = db.Column(db.Integer, Sequence("caconfig_seq", start=1, minvalue=1), primary_key=True)
     caconnector_id = db.Column(db.Integer, db.ForeignKey("caconnector.id"))
     Key = db.Column(db.Unicode(255), nullable=False)
     Value = db.Column(db.Unicode(2000), default="")
@@ -1046,7 +1097,7 @@ class Resolver(TimestampMethodsMixin, db.Model):
     __tablename__ = "resolver"
     __table_args__ = {"mysql_row_format": "DYNAMIC"}
     id = db.Column(
-        db.Integer, Sequence("resolver_seq"), primary_key=True, nullable=False
+        db.Integer, Sequence("resolver_seq", start=1, minvalue=1), primary_key=True, nullable=False
     )
     name = db.Column(db.Unicode(255), default="", unique=True, nullable=False)
     rtype = db.Column(db.Unicode(255), default="", nullable=False)
@@ -1076,7 +1127,7 @@ class Resolver(TimestampMethodsMixin, db.Model):
 class ResolverConfig(TimestampMethodsMixin, db.Model):
     """
     Each Resolver can have multiple configuration entries.
-    Each Resolver type can have different required config values. Therefor
+    Each Resolver type can have different required config values. Therefore
     the configuration is stored in simple key/value pairs. If the type of a
     config entry is set to "password" the value of this config entry is stored
     encrypted.
@@ -1085,7 +1136,7 @@ class ResolverConfig(TimestampMethodsMixin, db.Model):
     """
 
     __tablename__ = "resolverconfig"
-    id = db.Column(db.Integer, Sequence("resolverconf_seq"), primary_key=True)
+    id = db.Column(db.Integer, Sequence("resolverconf_seq", start=1, minvalue=1), primary_key=True)
     resolver_id = db.Column(db.Integer, db.ForeignKey("resolver.id"))
     Key = db.Column(db.Unicode(255), nullable=False)
     Value = db.Column(db.Unicode(2000), default="")
@@ -1147,7 +1198,7 @@ class ResolverRealm(TimestampMethodsMixin, db.Model):
     """
 
     __tablename__ = "resolverrealm"
-    id = db.Column(db.Integer, Sequence("resolverrealm_seq"), primary_key=True)
+    id = db.Column(db.Integer, Sequence("resolverrealm_seq", start=1, minvalue=1), primary_key=True)
     resolver_id = db.Column(db.Integer, db.ForeignKey("resolver.id"))
     realm_id = db.Column(db.Integer, db.ForeignKey("realm.id"))
     # If there are several resolvers in a realm, the priority is used the
@@ -1190,7 +1241,7 @@ class TokenOwner(MethodsMixin, db.Model):
 
     __tablename__ = "tokenowner"
     __table_args__ = {"mysql_row_format": "DYNAMIC"}
-    id = db.Column(db.Integer(), Sequence("tokenowner_seq"), primary_key=True)
+    id = db.Column(db.Integer(), Sequence("tokenowner_seq", start=1, minvalue=1), primary_key=True)
     token_id = db.Column(db.Integer(), db.ForeignKey("token.id"))
     resolver = db.Column(db.Unicode(120), default="", index=True)
     user_id = db.Column(db.Unicode(320), default="", index=True)
@@ -1271,7 +1322,7 @@ class TokenRealm(MethodsMixin, db.Model):
 
     __tablename__ = "tokenrealm"
     id = db.Column(
-        db.Integer(), Sequence("tokenrealm_seq"), primary_key=True, nullable=True
+        db.Integer(), Sequence("tokenrealm_seq", start=1, minvalue=1), primary_key=True, nullable=True
     )
     token_id = db.Column(db.Integer(), db.ForeignKey("token.id"))
     realm_id = db.Column(db.Integer(), db.ForeignKey("realm.id"))
@@ -1290,7 +1341,7 @@ class TokenRealm(MethodsMixin, db.Model):
         :param realm_id: The id of the realm
         :param token_id: The id of the token
         """
-        log.debug("setting realm_id to {0:d}".format(realm_id))
+        log.debug(f"setting realm_id to {realm_id:d}")
         if realmname:
             r = Realm.query.filter_by(name=realmname).first()
             self.realm_id = r.id
@@ -1339,7 +1390,7 @@ class PasswordReset(MethodsMixin, db.Model):
     __tablename__ = "passwordreset"
     __table_args__ = {"mysql_row_format": "DYNAMIC"}
     id = db.Column(
-        db.Integer(), Sequence("pwreset_seq"), primary_key=True, nullable=False
+        db.Integer(), Sequence("pwreset_seq", start=1, minvalue=1), primary_key=True, nullable=False
     )
     recoverycode = db.Column(db.Unicode(255), nullable=False)
     username = db.Column(db.Unicode(64), nullable=False, index=True)
@@ -1419,7 +1470,7 @@ class Challenge(MethodsMixin, db.Model):
     __tablename__ = "challenge"
     __table_args__ = {"mysql_row_format": "DYNAMIC"}
     id = db.Column(
-        BigIntegerType, Sequence("challenge_seq"), primary_key=True, nullable=False
+        BigIntegerType, Sequence("challenge_seq", start=1, minvalue=1), primary_key=True, nullable=False
     )
     transaction_id = db.Column(db.Unicode(64), nullable=False, index=True)
     data = db.Column(db.Unicode(512), default="")
@@ -1533,7 +1584,7 @@ class Challenge(MethodsMixin, db.Model):
         descr["serial"] = self.serial
         descr["data"] = self.get_data()
         if timestamp is True:
-            descr["timestamp"] = "{0!s}".format(self.timestamp)
+            descr["timestamp"] = f"{self.timestamp}"
         else:
             descr["timestamp"] = self.timestamp
         descr["otp_received"] = self.received_count > 0
@@ -1544,7 +1595,7 @@ class Challenge(MethodsMixin, db.Model):
 
     def __str__(self):
         descr = self.get()
-        return "{0!s}".format(descr)
+        return f"{descr}"
 
 
 def cleanup_challenges():
@@ -1558,7 +1609,7 @@ def cleanup_challenges():
         Challenge.query.with_for_update().filter(Challenge.expiration < c_now).delete()
         db.session.commit()
     except (OperationalError, IntegrityError) as e:
-        log.warning("Error in cleanup_challenges: {0!s}".format(e))
+        log.warning(f"Error in cleanup_challenges: {e}")
 
 
 # -----------------------------------------------------------------------------
@@ -1582,7 +1633,7 @@ class Policy(TimestampMethodsMixin, db.Model):
 
     __tablename__ = "policy"
     __table_args__ = {"mysql_row_format": "DYNAMIC"}
-    id = db.Column(db.Integer, Sequence("policy_seq"), primary_key=True)
+    id = db.Column(db.Integer, Sequence("policy_seq", start=1, minvalue=1), primary_key=True)
     active = db.Column(db.Boolean, default=True)
     check_all_resolvers = db.Column(db.Boolean, default=False)
     name = db.Column(db.Unicode(64), unique=True, nullable=False)
@@ -1597,7 +1648,7 @@ class Policy(TimestampMethodsMixin, db.Model):
     client = db.Column(db.Unicode(256), default="")
     time = db.Column(db.Unicode(64), default="")
     # If there are multiple matching policies, choose the one
-    # with the lowest priority number. We choose 1 to be the default priotity.
+    # with the lowest priority number. We choose 1 to be the default priority.
     priority = db.Column(db.Integer, default=1, nullable=False)
     conditions = db.relationship(
         "PolicyCondition",
@@ -1679,7 +1730,7 @@ class Policy(TimestampMethodsMixin, db.Model):
         If value is empty, it returns an empty array.
         The normal split would return an array with an empty string.
 
-        :param value: The string to be splitted
+        :param value: The string to be split
         :type value: basestring
         :return: list
         """
@@ -1730,7 +1781,7 @@ class Policy(TimestampMethodsMixin, db.Model):
 class PolicyCondition(MethodsMixin, db.Model):
     __tablename__ = "policycondition"
 
-    id = db.Column(db.Integer, Sequence("policycondition_seq"), primary_key=True)
+    id = db.Column(db.Integer, Sequence("policycondition_seq", start=1, minvalue=1), primary_key=True)
     policy_id = db.Column(db.Integer, db.ForeignKey("policy.id"), nullable=False)
     section = db.Column(db.Unicode(255), nullable=False)
     # We use upper-case "Key" and "Value" to prevent conflicts with databases
@@ -1769,7 +1820,7 @@ class MachineToken(MethodsMixin, db.Model):
     __tablename__ = "machinetoken"
     __table_args__ = {"mysql_row_format": "DYNAMIC"}
     id = db.Column(
-        db.Integer(), Sequence("machinetoken_seq"), primary_key=True, nullable=False
+        db.Integer(), Sequence("machinetoken_seq", start=1, minvalue=1), primary_key=True, nullable=False
     )
     token_id = db.Column(db.Integer(), db.ForeignKey("token.id"))
     machineresolver_id = db.Column(db.Integer())
@@ -1888,7 +1939,7 @@ class MachineTokenOptions(db.Model):
     __tablename__ = "machinetokenoptions"
     __table_args__ = {"mysql_row_format": "DYNAMIC"}
     id = db.Column(
-        db.Integer(), Sequence("machtokenopt_seq"), primary_key=True, nullable=False
+        db.Integer(), Sequence("machtokenopt_seq", start=1, minvalue=1), primary_key=True, nullable=False
     )
     machinetoken_id = db.Column(db.Integer(), db.ForeignKey("machinetoken.id"))
     mt_key = db.Column(db.Unicode(64), nullable=False)
@@ -1898,11 +1949,7 @@ class MachineTokenOptions(db.Model):
     machinetoken = db.relationship("MachineToken", lazy="joined", backref="option_list")
 
     def __init__(self, machinetoken_id, key, value):
-        log.debug(
-            "setting {0!r} to {1!r} for MachineToken {2!s}".format(
-                key, value, machinetoken_id
-            )
-        )
+        log.debug(f"setting {key!r} to {value!r} for MachineToken {machinetoken_id}")
         self.machinetoken_id = machinetoken_id
         self.mt_key = convert_column_to_unicode(key)
         self.mt_value = convert_column_to_unicode(value)
@@ -1960,7 +2007,7 @@ class EventHandler(MethodsMixin, db.Model):
     __tablename__ = "eventhandler"
     __table_args__ = {"mysql_row_format": "DYNAMIC"}
     id = db.Column(
-        db.Integer, Sequence("eventhandler_seq"), primary_key=True, nullable=False
+        db.Integer, Sequence("eventhandler_seq", start=1, minvalue=1), primary_key=True, nullable=False
     )
     # in fact the name is a description
     name = db.Column(db.Unicode(64), unique=False, nullable=True)
@@ -2101,7 +2148,7 @@ class EventHandlerCondition(db.Model):
     """
 
     __tablename__ = "eventhandlercondition"
-    id = db.Column(db.Integer, Sequence("eventhandlercond_seq"), primary_key=True)
+    id = db.Column(db.Integer, Sequence("eventhandlercond_seq", start=1, minvalue=1), primary_key=True)
     eventhandler_id = db.Column(db.Integer, db.ForeignKey("eventhandler.id"))
     Key = db.Column(db.Unicode(255), nullable=False)
     Value = db.Column(db.Unicode(2000), default="")
@@ -2144,7 +2191,7 @@ class EventHandlerOption(db.Model):
     """
 
     __tablename__ = "eventhandleroption"
-    id = db.Column(db.Integer, Sequence("eventhandleropt_seq"), primary_key=True)
+    id = db.Column(db.Integer, Sequence("eventhandleropt_seq", start=1, minvalue=1), primary_key=True)
     eventhandler_id = db.Column(db.Integer, db.ForeignKey("eventhandler.id"))
     Key = db.Column(db.Unicode(255), nullable=False)
     Value = db.Column(db.Unicode(2000), default="")
@@ -2201,7 +2248,7 @@ class MachineResolver(MethodsMixin, db.Model):
     __tablename__ = "machineresolver"
     __table_args__ = {"mysql_row_format": "DYNAMIC"}
     id = db.Column(
-        db.Integer, Sequence("machineresolver_seq"), primary_key=True, nullable=False
+        db.Integer, Sequence("machineresolver_seq", start=1, minvalue=1), primary_key=True, nullable=False
     )
     name = db.Column(db.Unicode(255), default="", unique=True, nullable=False)
     rtype = db.Column(db.Unicode(255), default="", nullable=False)
@@ -2232,7 +2279,7 @@ class MachineResolverConfig(db.Model):
     """
 
     __tablename__ = "machineresolverconfig"
-    id = db.Column(db.Integer, Sequence("machineresolverconf_seq"), primary_key=True)
+    id = db.Column(db.Integer, Sequence("machineresolverconf_seq", start=1, minvalue=1), primary_key=True)
     resolver_id = db.Column(db.Integer, db.ForeignKey("machineresolver.id"))
     Key = db.Column(db.Unicode(255), nullable=False)
     Value = db.Column(db.Unicode(2000), default="")
@@ -2360,7 +2407,7 @@ class SMSGateway(MethodsMixin, db.Model):
 
     __tablename__ = "smsgateway"
     __table_args__ = {"mysql_row_format": "DYNAMIC"}
-    id = db.Column(db.Integer, Sequence("smsgateway_seq"), primary_key=True)
+    id = db.Column(db.Integer, Sequence("smsgateway_seq", start=1, minvalue=1), primary_key=True)
     identifier = db.Column(db.Unicode(255), nullable=False, unique=True)
     description = db.Column(db.Unicode(1024), default="")
     providermodule = db.Column(db.Unicode(1024), nullable=False)
@@ -2478,7 +2525,7 @@ class SMSGatewayOption(MethodsMixin, db.Model):
     """
 
     __tablename__ = "smsgatewayoption"
-    id = db.Column(db.Integer, Sequence("smsgwoption_seq"), primary_key=True)
+    id = db.Column(db.Integer, Sequence("smsgwoption_seq", start=1, minvalue=1), primary_key=True)
     Key = db.Column(db.Unicode(255), nullable=False)
     Value = db.Column(db.UnicodeText(), default="")
     Type = db.Column(db.Unicode(100), default="option")
@@ -2526,7 +2573,7 @@ class eduMFAServer(MethodsMixin, db.Model):
 
     __tablename__ = "edumfaserver"
     __table_args__ = {"mysql_row_format": "DYNAMIC"}
-    id = db.Column(db.Integer, Sequence("edumfaserver_seq"), primary_key=True)
+    id = db.Column(db.Integer, Sequence("edumfaserver_seq", start=1, minvalue=1), primary_key=True)
     # This is a name to refer to
     identifier = db.Column(db.Unicode(255), nullable=False, unique=True)
     # This is the FQDN or the IP address
@@ -2579,7 +2626,7 @@ class RADIUSServer(MethodsMixin, db.Model):
 
     __tablename__ = "radiusserver"
     __table_args__ = {"mysql_row_format": "DYNAMIC"}
-    id = db.Column(db.Integer, Sequence("radiusserver_seq"), primary_key=True)
+    id = db.Column(db.Integer, Sequence("radiusserver_seq", start=1, minvalue=1), primary_key=True)
     # This is a name to refer to
     identifier = db.Column(db.Unicode(255), nullable=False, unique=True)
     # This is the FQDN or the IP address
@@ -2642,7 +2689,7 @@ class SMTPServer(MethodsMixin, db.Model):
 
     __tablename__ = "smtpserver"
     __table_args__ = {"mysql_row_format": "DYNAMIC"}
-    id = db.Column(db.Integer, Sequence("smtpserver_seq"), primary_key=True)
+    id = db.Column(db.Integer, Sequence("smtpserver_seq", start=1, minvalue=1), primary_key=True)
     # This is a name to refer to
     identifier = db.Column(db.Unicode(255), nullable=False)
     # This is the FQDN or the IP address
@@ -2716,7 +2763,7 @@ class ClientApplication(MethodsMixin, db.Model):
     """
 
     __tablename__ = "clientapplication"
-    id = db.Column(db.Integer, Sequence("clientapp_seq"), primary_key=True)
+    id = db.Column(db.Integer, Sequence("clientapp_seq", start=1, minvalue=1), primary_key=True)
     ip = db.Column(db.Unicode(255), nullable=False, index=True)
     hostname = db.Column(db.Unicode(255))
     clienttype = db.Column(db.Unicode(255), nullable=False, index=True)
@@ -2741,9 +2788,7 @@ class ClientApplication(MethodsMixin, db.Model):
                 db.session.commit()
             except (OperationalError, IntegrityError) as e:
                 db.session.rollback()
-                log.warning(
-                    "Unable to write ClientApplication entry to db: {0!s}".format(e)
-                )
+                log.warning(f"Unable to write ClientApplication entry to db: {e}")
         else:
             # update
             values = {"lastseen": self.lastseen}
@@ -2756,12 +2801,10 @@ class ClientApplication(MethodsMixin, db.Model):
                 db.session.commit()
             except (OperationalError, IntegrityError) as e:
                 db.session.rollback()
-                log.warning("Unable to update ClientApplication entry: {0!s}".format(e))
+                log.warning(f"Unable to update ClientApplication entry: {e}")
 
     def __repr__(self):
-        return "<ClientApplication [{0!s}][{1!s}:{2!s}] on {3!s}>".format(
-            self.id, self.ip, self.clienttype, self.node
-        )
+        return f"<ClientApplication [{self.id}][{self.ip}:{self.clienttype}] on {self.node}>"
 
 
 class Subscription(MethodsMixin, db.Model):
@@ -2771,7 +2814,7 @@ class Subscription(MethodsMixin, db.Model):
 
     __tablename__ = "subscription"
     __table_args__ = {"mysql_row_format": "DYNAMIC"}
-    id = db.Column(db.Integer, Sequence("subscription_seq"), primary_key=True)
+    id = db.Column(db.Integer, Sequence("subscription_seq", start=1, minvalue=1), primary_key=True)
     application = db.Column(db.Unicode(80), index=True)
     for_name = db.Column(db.Unicode(80), nullable=False)
     for_address = db.Column(db.Unicode(128))
@@ -2810,9 +2853,7 @@ class Subscription(MethodsMixin, db.Model):
         return ret
 
     def __repr__(self):
-        return "<Subscription [{0!s}][{1!s}:{2!s}:{3!s}]>".format(
-            self.id, self.application, self.for_name, self.by_name
-        )
+        return f"<Subscription [{self.id}][{self.application}:{self.for_name}:{self.by_name}]>"
 
     def get(self):
         """
@@ -2840,7 +2881,7 @@ class EventCounter(db.Model):
     """
 
     __tablename__ = "eventcounter"
-    id = db.Column(db.Integer, Sequence("eventcounter_seq"), primary_key=True)
+    id = db.Column(db.Integer, Sequence("eventcounter_seq", start=1, minvalue=1), primary_key=True)
     counter_name = db.Column(db.Unicode(80), nullable=False)
     counter_value = db.Column(db.Integer, default=0)
     node = db.Column(db.Unicode(255), nullable=False)
@@ -2912,7 +2953,7 @@ class Audit(MethodsMixin, db.Model):
 
     __tablename__ = AUDIT_TABLE_NAME
     __table_args__ = {"mysql_row_format": "DYNAMIC"}
-    id = db.Column(BigIntegerType, Sequence("audit_seq"), primary_key=True)
+    id = db.Column(BigIntegerType, Sequence("audit_seq", start=1, minvalue=1), primary_key=True)
     date = db.Column(db.DateTime, index=True)
     startdate = db.Column(db.DateTime)
     duration = db.Column(db.Interval(second_precision=6))
@@ -2983,7 +3024,7 @@ class Audit(MethodsMixin, db.Model):
 class UserCache(MethodsMixin, db.Model):
     __tablename__ = "usercache"
     __table_args__ = {"mysql_row_format": "DYNAMIC"}
-    id = db.Column(db.Integer, Sequence("usercache_seq"), primary_key=True)
+    id = db.Column(db.Integer, Sequence("usercache_seq", start=1, minvalue=1), primary_key=True)
     username = db.Column(db.Unicode(64), default="", index=True)
     used_login = db.Column(db.Unicode(64), default="", index=True)
     resolver = db.Column(db.Unicode(120), default="")
@@ -3001,7 +3042,7 @@ class UserCache(MethodsMixin, db.Model):
 class AuthCache(MethodsMixin, db.Model):
     __tablename__ = "authcache"
     __table_args__ = {"mysql_row_format": "DYNAMIC"}
-    id = db.Column(db.Integer, Sequence("authcache_seq"), primary_key=True)
+    id = db.Column(db.Integer, Sequence("authcache_seq", start=1, minvalue=1), primary_key=True)
     first_auth = db.Column(db.DateTime, index=True)
     last_auth = db.Column(db.DateTime, index=True)
     username = db.Column(db.Unicode(64), default="", index=True)
@@ -3035,7 +3076,7 @@ class PeriodicTask(MethodsMixin, db.Model):
 
     __tablename__ = "periodictask"
     __table_args__ = {"mysql_row_format": "DYNAMIC"}
-    id = db.Column(db.Integer, Sequence("periodictask_seq"), primary_key=True)
+    id = db.Column(db.Integer, Sequence("periodictask_seq", start=1, minvalue=1), primary_key=True)
     name = db.Column(db.Unicode(64), unique=True, nullable=False)
     active = db.Column(db.Boolean, default=True, nullable=False)
     retry_if_failed = db.Column(db.Boolean, default=True, nullable=False)
@@ -3188,7 +3229,7 @@ class PeriodicTaskOption(db.Model):
     """
 
     __tablename__ = "periodictaskoption"
-    id = db.Column(db.Integer, Sequence("periodictaskopt_seq"), primary_key=True)
+    id = db.Column(db.Integer, Sequence("periodictaskopt_seq", start=1, minvalue=1), primary_key=True)
     periodictask_id = db.Column(db.Integer, db.ForeignKey("periodictask.id"))
     key = db.Column(db.Unicode(255), nullable=False)
     value = db.Column(db.Unicode(2000), default="")
@@ -3236,7 +3277,7 @@ class PeriodicTaskLastRun(db.Model):
     """
 
     __tablename__ = "periodictasklastrun"
-    id = db.Column(db.Integer, Sequence("periodictasklastrun_seq"), primary_key=True)
+    id = db.Column(db.Integer, Sequence("periodictasklastrun_seq", start=1, minvalue=1), primary_key=True)
     periodictask_id = db.Column(db.Integer, db.ForeignKey("periodictask.id"))
     node = db.Column(db.Unicode(255), nullable=False)
     timestamp = db.Column(db.DateTime(False), nullable=False)
@@ -3301,7 +3342,7 @@ class MonitoringStats(MethodsMixin, db.Model):
     """
 
     __tablename__ = "monitoringstats"
-    id = db.Column(db.Integer, Sequence("monitoringstats_seq"), primary_key=True)
+    id = db.Column(db.Integer, Sequence("monitoringstats_seq", start=1, minvalue=1), primary_key=True)
     # We store this as a naive datetime in UTC
     timestamp = db.Column(db.DateTime(False), nullable=False, index=True)
     stats_key = db.Column(db.Unicode(128), nullable=False)
@@ -3338,7 +3379,7 @@ class Serviceid(TimestampMethodsMixin, db.Model):
     __tablename__ = "serviceid"
     __table_args__ = {"mysql_row_format": "DYNAMIC"}
     id = db.Column(
-        db.Integer, Sequence("serviceid_seq"), primary_key=True, nullable=False
+        db.Integer, Sequence("serviceid_seq", start=1, minvalue=1), primary_key=True, nullable=False
     )
     name = db.Column(db.Unicode(255), default="", unique=True, nullable=False)
     Description = db.Column(db.Unicode(2000), default="")
@@ -3371,7 +3412,7 @@ class Tokengroup(TimestampMethodsMixin, db.Model):
     __tablename__ = "tokengroup"
     __table_args__ = {"mysql_row_format": "DYNAMIC"}
     id = db.Column(
-        db.Integer, Sequence("tokengroup_seq"), primary_key=True, nullable=False
+        db.Integer, Sequence("tokengroup_seq", start=1, minvalue=1), primary_key=True, nullable=False
     )
     name = db.Column(db.Unicode(255), default="", unique=True, nullable=False)
     Description = db.Column(db.Unicode(2000), default="")
@@ -3420,7 +3461,7 @@ class TokenTokengroup(TimestampMethodsMixin, db.Model):
         {"mysql_row_format": "DYNAMIC"},
     )
     id = db.Column(
-        db.Integer(), Sequence("tokentokengroup_seq"), primary_key=True, nullable=True
+        db.Integer(), Sequence("tokentokengroup_seq", start=1, minvalue=1), primary_key=True, nullable=True
     )
     token_id = db.Column(db.Integer(), db.ForeignKey("token.id"))
     tokengroup_id = db.Column(db.Integer(), db.ForeignKey("tokengroup.id"))

@@ -1,12 +1,12 @@
 # Build stage
-FROM python:3.14.3-slim-trixie@sha256:5e59aae31ff0e87511226be8e2b94d78c58f05216efda3b07dbbed938ec8583b AS builder
+FROM python:3.14.7-slim-trixie@sha256:51dafde81dbdb6ebde285137a295cf18a47ca95234fe388a343719cb97305b3d AS builder
 WORKDIR /tmp
 COPY . .
 RUN pip install --no-cache-dir build && \
     python -m build --sdist --wheel --outdir dist/
 
 # Final stage
-FROM python:3.14.3-slim-trixie@sha256:5e59aae31ff0e87511226be8e2b94d78c58f05216efda3b07dbbed938ec8583b
+FROM python:3.14.7-slim-trixie@sha256:51dafde81dbdb6ebde285137a295cf18a47ca95234fe388a343719cb97305b3d
 
 # Install system dependencies
 RUN apt-get update && \
@@ -15,7 +15,7 @@ RUN apt-get update && \
     apt-get clean && \
     rm -rf /var/lib/apt/lists/*
 
-RUN pip install --no-cache-dir psycopg2 gunicorn
+RUN pip install --no-cache-dir psycopg2 gunicorn pymssql
 
 # Copy the wheel file from the builder stage
 COPY --from=builder /tmp/dist/*.whl /dist/
@@ -31,7 +31,7 @@ VOLUME ["/etc/edumfa"]
 COPY ./deploy/docker/entrypoint.sh /opt/edumfa/entrypoint.sh
 COPY ./deploy/docker/edumfa_config.py /opt/edumfa/edumfa_config.py
 COPY ./deploy/docker/logging.yml /opt/edumfa/logging.yml
-COPY ./deploy/gunicorn/edumfaapp.py /opt/edumfa/app.py
+COPY ./deploy/docker/edumfaapp.py /opt/edumfa/app.py
 
 # Create directory for user scripts
 RUN mkdir -p /opt/edumfa/user-scripts
@@ -55,4 +55,5 @@ ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     PATH="/opt/edumfa:$PATH"
 
-CMD ["./entrypoint.sh"]
+ENTRYPOINT ["./entrypoint.sh"]
+CMD ["gunicorn", "--no-control-socket", "--bind", "0.0.0.0:8000", "--workers", "4", "app"]
